@@ -5,7 +5,7 @@ on:
     # Nightly at 02:00 UTC
     - cron: "0 2 * * *"
   push:
-    branches: [main]
+    branches: [main, docker-support]
     paths:
       - "Dockerfile"
       - ".dockerignore"
@@ -31,7 +31,7 @@ env:
 
 jobs:
   docker:
-    name: Build multi-arch image
+    name: Build and test Docker variants
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -62,36 +62,74 @@ jobs:
             type=sha,prefix=sha-
             type=schedule,pattern={{date 'YYYYMMDD'}}
 
-      - name: Build for smoke test
+      - name: Build full image for smoke test
         uses: docker/build-push-action@v6
         with:
           context: .
+          target: runtime
           load: true
-          tags: smoke:test
+          tags: full:smoke
           cache-from: type=gha
 
-      - name: Smoke test
+      - name: Smoke test full image and Chromium
         run: |
-          docker run -d --init --name smoke --user 1000:1000 smoke:test
+          docker run -d --init --name full --user 1000:1000 full:smoke
           for i in $(seq 30); do
-            docker exec smoke wget -qO- http://127.0.0.1:4141/health && break
+            docker exec full wget -qO- http://127.0.0.1:4141/health && break
             sleep 1
           done
-          docker exec smoke wget -qO- http://127.0.0.1:4141/health
-          docker exec smoke node --input-type=module -e "
+          docker exec full wget -qO- http://127.0.0.1:4141/health
+          docker exec full node --input-type=module -e "
             const { chromium } = await import('/app/.output/server/node_modules/playwright/index.mjs');
             const c = await chromium.launchPersistentContext('/tmp/p', { executablePath: process.env.CHROMIUM_PATH, args: ['--no-sandbox'] });
             await c.close();
           "
 
-      - name: Build and push
+      - name: Build slim image for smoke test
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          target: runtime-slim
+          load: true
+          tags: slim:smoke
+          cache-from: type=gha
+
+      - name: Smoke test slim image
+        run: |
+          docker run -d --init --name slim --user 1000:1000 slim:smoke
+          for i in $(seq 30); do
+            docker exec slim wget -qO- http://127.0.0.1:4141/health && break
+            sleep 1
+          done
+          docker exec slim wget -qO- http://127.0.0.1:4141/health
+          docker exec slim sh -c '! command -v chromium && ! command -v chromium-browser'
+
+      - name: Build and push full multi-arch image
         uses: docker/build-push-action@v6
         with:
           context: .
           file: ./Dockerfile
+          target: runtime
           platforms: linux/amd64,linux/arm64
           push: ${{ github.event_name != 'pull_request' }}
           tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          provenance: false
+          sbom: false
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Build and push slim multi-arch image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          target: runtime-slim
+          platforms: linux/amd64,linux/arm64
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: |
+            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:slim
+            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:slim-sha-${{ github.sha }}
           labels: ${{ steps.meta.outputs.labels }}
           provenance: false
           sbom: false
