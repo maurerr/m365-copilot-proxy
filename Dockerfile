@@ -27,11 +27,9 @@ RUN pnpm --filter '@m365-copilot/proxy...' build \
  && find . -name '*.map' -delete \
  && test -z "$(find . -name '*.node')"
 
-FROM node:24-alpine AS runtime
+# Shared production runtime. No browser package is installed in this stage.
+FROM node:24-alpine AS runtime-base
 WORKDIR /app
-
-# The automated (email + password + TOTP) sign-in drives a real browser
-RUN apk add --no-cache chromium
 
 RUN addgroup -S -g 1001 nodejs \
  && adduser -S -u 1001 -G nodejs -h /home/nitro nitro \
@@ -41,11 +39,12 @@ RUN addgroup -S -g 1001 nodejs \
 COPY --link --from=build /app/packages/proxy/.output ./.output
 COPY --link --from=build /app/packages/proxy/bin ./bin
 
-# HOME is pinned so `--user` keeps finding the mounted config; XDG dirs give
-# Chromium somewhere writable under any UID
+# HOME is pinned so --user keeps finding the mounted config; XDG dirs give
+# Chromium somewhere writable under any UID when the browser is installed.
 ENV NODE_ENV=production HOST=0.0.0.0 PORT=4141 \
-    HOME=/home/nitro CHROMIUM_PATH=/usr/bin/chromium-browser \
+    HOME=/home/nitro \
     XDG_CONFIG_HOME=/tmp/.config XDG_CACHE_HOME=/tmp/.cache
+
 USER nitro
 EXPOSE 4141
 
@@ -53,3 +52,14 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=10s \
   CMD ["node", "-e", "fetch('http://127.0.0.1:'+process.env.PORT+'/health').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"]
 
 CMD ["node", "bin/m365-proxy.mjs"]
+
+# Smaller variant for deployments using saved tokens or an external Selenium Grid.
+# This is intentionally not the default final stage.
+FROM runtime-base AS runtime-slim
+
+# Default image: includes Chromium for automated email + password + TOTP login.
+FROM runtime-base AS runtime
+USER root
+RUN apk add --no-cache chromium
+ENV CHROMIUM_PATH=/usr/bin/chromium-browser
+USER nitro
