@@ -6743,6 +6743,20 @@ A failed runtime request's retry goes into a fresh conversation, and the proxy d
 conversations 30 minutes after their last request and, at startup, those a stopped proxy left (F140).
 `core/src/backends.ts`, `core/src/aether.ts`, `core/src/runtime-ledger.ts`.
 
+### H48b — the runtime takes attachments the proxy doesn't forward 🟢
+Confirmed Nov 21 on one premium account, GPT-6.2 Sol (`gpt-6.2-sol-substrate`), one turn per backend. All
+five synthetic files (PNG, TXT, PDF, DOCX, XLSX) uploaded with HTTP 200, and both Cowork and Code recovered
+all five random codes absent from the prompt (5/5 each). Cowork ran 14 tools and charged ~64.93 credits;
+Code ran 5 and charged ~12.04. This proves attachment ingestion on these two routes, not every model's
+native vision or every document format. The proxy still drops attachments; its adapter, not the runtime,
+is the limitation.
+
+Promoted wire shape to [API doc §14](m365-copilot-api.md#14-the-agent-runtime--cowork-and-code-nov-2026).
+Evidence: `scripts/runtime-attachments-probe.mjs --verify` (E-RUNTIME-ATTACHMENTS), run Nov 21. The web
+client's bundle `24463.9796d05d.js` supplied the upload and message shape. The initial read-only probe found
+no OpenAPI schema, and `/v1/files` required a `path` query; that route is not the upload endpoint. Both
+synthetic conversations were deleted (204); Cowork's first delete returned a transient 503.
+
 ## 49. Nov 20 2026 — the probe helper over StreamHub
 
 `scripts/_probe-chat.mjs` now sends its one turn over StreamHub with `transport: "streamhub"`, or on
@@ -9192,6 +9206,9 @@ doesn't answer it either: no StreamHub turn of §49 F143 (Nov 20, GPT-6.2 Astra'
 as the control.
 **Falsified** if the credits don't change. If they do, `/v1/models` should list the model with `_credit`
 (`CHAT_MODELS` in `backends.ts`).
+**Dec 15 (§73 F210, F214), 🟡:** on an account billed in Copilot credits the selector lists the model as using
+them (`creditInUse`), so `/v1/models` now marks it `_credit`. Its Chat turns didn't lower the agent runtime's
+credit budget, and no frame reported a charge; the AI-credits entitlement itself is still unread.
 
 ### H70b — does `gpt-6.3-astra` solve agent-less under `relay_batch`? 🔴
 The tone serves agent-less on a premium account too (F197), where M365's code interpreter is on (F198's
@@ -9443,3 +9460,336 @@ and to set `M365_SCENARIO=OfficeWebIncludedCopilot`, which sends `Gpt_62_Chat` w
 `gpt-6.2` requests on a premium account through the proxy, counted by the handler's "got no answer under"
 log lines; and `turnState` on a non-premium account's progress-only turn (§61 F170's route), to see whether
 `Failed` tells the two apart. **Falsified** by no such turn in 300 agent-less turns.
+
+## 73. Dec 15 2026 — GPT-6.3 Astra's thinking levels, its route, and how much it reads
+
+**Question.** The web client's selector listed "GPT-6.3 Astra" on Dec 15 for an account billed in Copilot
+credits, with a reasoning-effort choice. Does that choice reach the model, which route serves the model that
+uses it, and how much context does the model get? The account: Microsoft-internal, premium, billed in credits.
+Probes: `scripts/thinking-level-probe.mjs` and `scripts/context-needle-probe.mjs` (`_probe-chat.mjs`, one new
+conversation per turn, agent-less, no Bing, no code-interpreter `optionsSets`), 45–90 s apart; results in
+`scripts/thinking-level-out/` and `scripts/context-needle-out/`.
+
+### F210 — the selector offers thinking levels, and the request carries the pick as `thinkingLevel` 🟢
+`chathub-tones.mjs --save` (20:40Z) listed 14 items: F201's seven, Fable 5.2 (`Claude_Fable`), GPT-6.3 Astra
+(`Gpt_63_Astra_Reasoning`), Copilot-1 (`DeepSeek_Flash`), MAI Flash (`Mai_Auto`), Grok 4.6 (`Grok_Reasoning`),
+Compare (`Forum`) and Critique (`Enhance`). Three items carry `thinkingLevels: {options, default, infoMessage}`:
+GPT-6.3 Astra `low medium high xhigh max`, default `medium`; Fable the same, default `high`; Grok `low medium
+high`, default `medium` ("Higher effort is more thorough, but is slower and uses more credits."). Those three,
+Compare and Critique have `usageBasedBillingEnabled: true`, `status: "creditInUse"` and `requiredBillingEntitlements:
+["UsageBasedBilling"]`; GPT-6.3 Astra's `infoMessage` is "This advanced model uses credits to run." The web
+client's own bundles (`scripts/webclient-js-grep.mjs`, the app loaded in Chrome with no chat turn) build the
+request with `tone`, then `thinkingLevel` and `fastModeLevel` when set, on the StreamHub path
+(`tone:this.tone,thinkingLevel:this.thinkingLevel,fastModeLevel:this.fastModeLevel`) and the Chathub one alike.
+
+**Shipped:** a Chat turn sends the request's `reasoning_effort` as `thinkingLevel` for the tones whose item lists
+levels (`TONE_THINKING_LEVELS`: GPT-6.3 Astra and Fable; Grok is unmapped), `minimal` and `none` as `low`, Codex's
+`ultra` (its level above `max`, the Codex app's `model_reasoning_effort` here) as the tone's highest, and nothing for any
+other tone or value. The server takes any string: an unknown level (`bogus`) answered as the
+default did (F211), so a level sent to another tone would prove nothing.
+
+### F211 — on GPT-6.3 Astra the level changes how long it reasons and whether it gets the answer 🟢 (n=4 at `max` and `low`, n=2 at the default)
+StreamHub, `officeweb` + `Premium`. The problem: how many 8-digit strings have d1+…+d4 = d5+…+d8+3 and no digit
+equal to either of the two before it (1,172,272, by brute force), "Don't use code or tools… Reply with only the
+final number." Two interleaved rounds (21:02–21:20Z), seconds to the first text:
+
+| level | first text | answers right | notes |
+|---|---|---|---|
+| `max` | 101, 87, 99, 93 | 4/4 | only EarlyProgress messages |
+| none (the default, `medium`) | 60, 69 | 0/2 | 1,172,644 and 1,168,624 |
+| `low` | 11, 51, 11, 49 | 3/4 | one 11 s run showed "Coding and executing", the model's sandbox; the other's progress wasn't recorded |
+
+Every `max` turn took longer than every other turn: one-sided p = 1/210 against the other six, 1/70 against
+`low`, 1/15 against the default. A smaller problem (6-digit strings, 34,089) ran the same way: `low` 11.6 s and
+wrong, `max` 17.5 and 15.1 s and right, `bogus` 12.8 s and right. An AIME 2024 problem (answer 699) took 9.0 s at
+`low` and 8.4 s at `max`, right both times: a problem in the training data shows nothing.
+
+### F212 — the included scenario's `Gpt_63_Astra_Reasoning` doesn't work a problem out, at any level 🟢 (n=3 included, n=3 paid)
+Chathub, F211's problem (21:21–21:32Z). On `OfficeWebIncludedCopilot` the turn answered "I can't determine the
+exact number reliably without computation." in 5.1–5.9 s at `max`, `low` and no level. On `OfficeWebPaidCopilot`
++ `Premium` it reasoned for 95.8 and 91.8 s at `max` and got it right both times, and at `low` it was right in
+13.4 s by running code. #216's puzzle ranking, at the default level, timed the tone at 13 s on the included
+scenario and 25 s on the paid one. **Shipped:** `Gpt_63_Astra_Reasoning` joins `PAID_SCENARIO_TONES`, as
+`Gpt_62_Chat` did (§71). A non-premium account is refused it on both scenarios (F196), so no account loses a
+route. StreamHub turns go under `officeweb` (or the paid scenario with Work IQ off) and reached the reasoning
+model either way.
+
+### F213 — one turn reads 1M tokens; a conversation keeps no more than GPT-6.x's 🟢 (n=1 per size)
+`context-needle-probe.mjs`: log-line filler (2.578 characters an o200k token, counted with tiktoken's
+`o200k_base`), three codes at 1%, 50% and 99%, the question last; StreamHub, `officeweb`, no level:
+
+| characters | o200k tokens | codes | time |
+|---|---|---|---|
+| 780,288 | 302,725 | 3/3 | 18.4 s |
+| 900,283 | 349,389 | 3/3 | 16.4 s |
+| 2,000,256 | 776,243 | 3/3 | 47.9 s |
+| 2,600,322 | 1,009,188 | 3/3 | 120.8 s |
+| 3,400,293 | ~1.32M | no answer and no `request_end` in 900 s | – |
+
+The other GPT-6.x tones refused about 291k (§47 F128). Through the proxy (StreamHub, 22:16–22:24Z), the
+900k-character message as one user message:
+- in the default 400 kB parts (3 M365 turns): 2/3, the 1% code missing;
+- with `M365_TURN_CHUNK_BYTES=2500000`, the log and "reply with only OK" as one turn (answered "OK"), then a
+  follow-up asking for the codes 30 s later: that turn's `numUserMessagesInConversation` read 1, the handler
+  replayed the whole request in a fresh conversation, and the answer had 1 of the 3 codes;
+- over Chathub on the paid scenario with `M365_TURN_CHUNK_BYTES=0`, one whole turn: 3/3 in 13.8 s.
+
+So M365 doesn't keep a long opening for this model either (§46 F125), and over parts it works from what it
+keeps, as GPT-6.x does past ~270k (F130). **Shipped:** nothing changes in the parts; `/v1/models` keeps the
+`_272k` label, the window a conversation gets. A one-off request gets the long window whole under
+`M365_TURN_CHUNK_BYTES=0`.
+
+### F214 — what its turns cost isn't readable in-band 🟡
+None of the 16 StreamHub turns carried a `billing_info` or `cost_info` item. The Chathub turns' metering maps,
+on both scenarios, had `GPT63AstraQueryDaily`, `GPT63AstraQueryWeekly` and their `…Word` keys at 0, with
+`GPT62AstraQuery*` and `GPT63SupernovaQuery*` at 0 too, and the turns were served. The agent runtime's credit
+budget (`GET /v1/entitlement`) read 940,980 before a `max` turn, right after it and 2 minutes later: Chat's
+credits are another meter. **Shipped:** `/v1/models` lists `gpt-6.3-astra(chat)_272k_credit`, from the
+selector's mark (H70a).
+
+### F221 — on a premium account not billed in credits, GPT-6.3 Astra doesn't reason and Fable isn't Fable 🟡 (one account, n=1–3 per route)
+m365coder's live review of #217 (Dec 16), on a paid E5 enterprise account with no `UsageBasedBilling`
+entitlement, no `GPT63AstraQuery*` keys in its metering map, and a selector of seven items without GPT-6.3
+Astra or Fable. F211's problem got "I can't determine the exact number reliably without computation." on every
+route and level, 4–10 s a turn: Chathub's included scenario (`max`: 2.4 s to the first text, 5.8 s the turn),
+the paid scenario + `Premium` (`low` 5.4 / 7.7 s, the default 4.6 / 7.5 s, `max` 6.1 / 8.1 s) and StreamHub's
+`officeweb` (`low` 7.2 / 10.1 s, `max` 4.0 / 6.8 s). #216's 8-house puzzle on the paid scenario: `low` 8.1 /
+16.8 s, `max` 18.5 / 25.1 s, both stopping on partial deductions. None of the 26 metering keys moved. The tone
+served otherwise: F213's 900k-character needle came back 3/3 over StreamHub (10.6 s) and on Chathub's included
+scenario (8.1 s), and the proxy's tool loops with the agent attached answered at `max` and `ultra`.
+`Claude_Fable` self-IDed as "Microsoft Copilot; 2024-06" on the included scenario, "GPT-5; 2025-12" on the paid
+one and "GPT-5.6; 2025-12" under `officeweb`; a 6-digit counting problem (19,952) got 7,420 at `low` and 7,458
+at `max` (31.5 and 33.3 s) on the included scenario, 18,720 and 19,336 (14.5 and 17.0 s) on the paid one. A
+non-premium account is still refused both. So only the account billed in credits got the model that reasons
+and answers to its level (F211, F212); before a turn, its selector (`chathub-tones.mjs`) and its metering map
+(`metering.mjs`) tell the two accounts apart. **Shipped:** the README, AGENTS.md and the API doc say so.
+
+### H73a — does Fable's thinking level work as GPT-6.3 Astra's does? 🔴
+The selector offers Fable `low` … `max` (F210), and the proxy sends it; no turn has measured it. **Probe:**
+`thinking-level-probe.mjs --tone Claude_Fable --levels max,low,max,low`, F211's problem. **Falsified** if `max`
+and `low` take the same time and get the same answers. On an account not billed in credits the tone isn't
+Fable (F221), so only an account billed in credits can run the probe. Asking the model is no shortcut: to
+"Respond with only your reasoning effort level" it said "Low" at `max` and at `low` (the account billed in
+credits, the included scenario, Dec 16, n=1 each), and GPT-6.3 Astra on the paid scenario "I can't share that
+internal setting." at `max` and `low`, "Medium" with no level.
+
+### H73b — is `relay_batch` still the framing for the paid scenario's GPT-6.3 Astra? 🔴
+§70's sweep ran on the included scenario, which F212 found serves a model that doesn't reason.
+**Prediction:** the user-voice framings still win, with fewer give-ups. **Probe:** §70's phase A on the paid
+scenario. **Falsified** if a `<system>`-tagged framing beats `relay_batch` on solves.
+
+### H73c — what ends a GPT-6.3 Astra turn between 1.01M and 1.32M tokens? 🔴
+2.6M characters answered in 121 s; 3.4M got nothing at all in 900 s (F213), neither a refusal nor
+`request_end`. **Probe:** 3.0M characters with a 30-minute timeout, then halve the gap. **Answered** by a
+refusal item, or by an answer.
+
+### H73d — is billing in credits what gets an account the GPT-6.3 Astra that reasons? 🔴
+F221's account had no `UsageBasedBilling`, no `GPT63AstraQuery*` keys and no selector item for the model; the
+account billed in credits had all three (F210, F214). **Prediction:** a third premium account reasons at `max`
+exactly when its metering map has the keys. **Probe:** on that account, `metering.mjs` and `chathub-tones.mjs
+--save`, then E-THINK on the paid scenario. **Falsified** by an account with the keys whose `max` turns answer
+in seconds, or one without them whose `max` turns reason.
+
+## 74. Dec 5 2026 — Claude Code and Codex straight to the proxy (`/v1/messages`, `/v1/responses`)
+
+The proxy now serves the Anthropic Messages API (`messages.ts`) and the OpenAI Responses API (`responses.ts`)
+itself, as the Go gateway M365-Copilot2API does for its own M365 client; ours are written from the public
+API formats. Each request becomes a chat-completions request for `handleChatCompletion`, and its stream
+(`chat-events.ts`) goes back live as the client's events: the chain of thought as a reasoning summary or a
+thinking block, the text, each tool call. `GET /v1/models` gives Codex (a `codex…` user-agent or
+`?client_version=`) a model catalog of its own: a short brief as every model's instructions, direct tools and
+the windows of §47. Windows 11, a premium account; the proxy as `local/start-m365-proxy.ps1 -StreamHub
+-GptAgentless` starts it (StreamHub, `relay_batch`, no code interpreter, `M365_HARNESS_PROMPT=lean`,
+`M365_NARRATE=sentence`, `M365_WORK_IQ=0`).
+
+### F215 — live, one task each: Codex and Claude Code solved theirs 🟢
+- **Codex 0.157.0-alpha.9**, `gpt-6.2-sol` (`Gpt_62_Sol_Reasoning`, the paid scenario over StreamHub), Dec 5
+  21:09–21:13Z: fix a misspelled greeting in `hello.py` and run it. 3 M365 turns in one conversation: two
+  `exec_command` calls, Python piped to `python -` from PowerShell (the first stopped with exit 1, its pattern
+  not matching the file; the second fixed it and printed `Hello, world`), then the answer. Codex showed the
+  sentence before each call as its commentary. It ran on the proxy's catalog (F218).
+- **Claude Code 2.1.337**, `claude-sonnet-5` (`Claude_Sonnet_5`, the paid scenario over StreamHub), 21:23Z:
+  `calc.py` subtracts instead of adding. 4 turns in one conversation, 38 s: `Bash` `cat -n calc.py`, `Edit`,
+  `Bash` `python calc.py`, the answer; plus one side conversation (F216). The calls arrived in Claude Code's
+  own schema (`timeout`, `description`, `run_in_background` on `Bash`).
+
+n=1 each, no bench. Evidence: the debug log, Dec 5 21:09–21:24Z.
+
+### F216 — Claude Code's `auto` permission mode spends a fresh conversation and a ~142k-character prompt on each command it vets 🟢
+Live (the user's global `defaultMode: auto`), before `python calc.py` Claude Code sent a tool-less request,
+"You are a security monitor for autonomous AI coding agents…", 142,257 characters, which opened a new M365
+conversation and was answered `<severity>2</severity>`. `cat -n calc.py` wasn't vetted. On
+`scripts/gateway-fake-m365.mjs` (no quota; `FAKE_REPLY` a `python -c` block), one command under `auto` made
+three such requests, each a fresh conversation (the fake's answer is no verdict, so Claude Code asked again),
+and then Claude Code refused to run it ("Auto mode could not evaluate this action"). With
+`"permissions": {"defaultMode": "acceptEdits"}` in the `--settings` file, which overrides the user's own
+setting, no such request was made and the command ran. An `echo` isn't vetted under either mode. Each
+vetted command thus costs a conversation from the thread budget (F13) and a prompt seven times the task's;
+the setup now pins `acceptEdits` (docs/claude-code-codex.md).
+
+### F217 — Claude Code 2.1.337's request: a `system` message between turns, a JSON `user_id`, its effort, and the user's Anthropic key 🟢
+Captured on a local listener, then deleted:
+- `messages` was `[user, system]`. The `system` message, one text block with `cache_control`, is the
+  environment `<system-reminder>` that earlier versions put in the user turn. The endpoint's first version
+  refused it (400, role must be `user` or `assistant`). It now goes as user text: a follow-up turn drops
+  `system` messages (`formatDeltaMessages`), and Sonnet 5 reads a `<system>` block in a turn as an injection
+  (§21). copilot-api sends it as user text too.
+- `metadata.user_id` is JSON (`device_id`, `account_uuid`, `session_id`), not `user_…_account_…_session_<id>`;
+  the session id keys the conversation (`prompt_cache_key`) in either form.
+- `output_config: {effort: "high"}` (now the Cowork/Code runtime's `reasoning_effort`), `thinking: {type:
+  "adaptive"}`, `context_management`, and the `anthropic-beta` flag `afk-mode-2026-01-31`.
+- The headers carried `Authorization: Bearer <ANTHROPIC_AUTH_TOKEN>` and, in `x-api-key`, the Anthropic API key
+  that Claude Code holds, sent to whatever `ANTHROPIC_BASE_URL` names. The proxy compares that header with its
+  own key only when no bearer token came, and logs no headers.
+
+### F218 — Codex 0.157 takes a custom provider's catalog only with `model_catalog_url`, a provider key and `api_key_model_discovery` 🟢
+Without them Codex ran on its bundled fallback metadata: a 258,400-token usable window (272,000 at 95%),
+`exec_command`, its skills instructions, no brief. In `rust-v0.157.0-alpha.9`,
+`OpenAiModelsEndpoint::supports_api_key_models` is true only with a `model_catalog_url` (or for OpenAI itself),
+and the models manager refreshes for API-key auth only when the provider has a key (`env_key` or
+`experimental_bearer_token`) and the `api_key_model_discovery` feature (under development, off by default) is
+on. On main, `supports_gateway_catalog` also fetches `{base_url}/models` unasked when the base URL is `https`
+with no query. With the three set, `codex debug models` listed the proxy's 69 entries (`gpt-6.2-sol`:
+`unified_exec`, `tool_mode: direct`, 225,000, the brief), with no turn spent. In 0.157 `shell_command` is an
+alias of `unified_exec` (`ConfigShellToolType` has only `UnifiedExec` and `Disabled`), so the shell tool is
+`exec_command` whatever the catalog says, and `base_instructions` is a legacy field, used only when
+`model_messages.instructions_template` is missing.
+
+### F219 — Codex's first command in a new workspace waited four minutes; a run inside this repo never got to its command 🟡
+Outside the repo: the call arrived at 21:09:29.9, Codex rewrote `cap_sid` in its `CODEX_HOME` at 21:09:30,
+and the 1.6-second command finished at 21:13:22.8; the second call ran 2 s after it arrived. An earlier run
+with its working directory in `local/` of this repo spent ~180 s of CPU over 8 minutes with no child process
+and was stopped. Both: `sandbox = "unelevated"`, `-s workspace-write`, a new `CODEX_HOME`. The proxy wasn't
+waiting: the turn had ended (`response.completed` in Codex's rollout). That first prompt was 80,097
+characters, since Codex read this repo's AGENTS.md from the parent directory.
+
+### F220 — the Codex app's engine (0.173) sends every tool in a namespace and its brief as a developer message; Code Mode works direct 🟢
+Captured from the user's app configuration (Codex 0.173.0-alpha.4.1, the Code Mode catalog built from
+copilot-api's) against a local listener: the request has no `instructions` and no `tools`. The brief
+(`model_instructions_file`) is the first developer message, and the tools come in an `additional_tools`
+input item, each in a namespace: `functions` (the custom `exec` with a Lark grammar, `wait`,
+`request_user_input`), `collaboration` (six subagent tools) and `mcp__cua_repl` (`js`, `js_reset`).
+copilot-api shows the model `functions__exec` and the like, and puts the `namespace` back on each call.
+The endpoint's first version flattened them to bare names and sent calls back without a namespace; it
+now does as copilot-api does, so the proxy's Code Mode handling (`isCodeModeExecTool`, the
+`tools.exec_command` wrapper) applies unchanged. On `gateway-fake-m365.mjs` the app's engine ran a shell
+block through `functions.exec` and finished. Live (Dec 5 22:52Z), `m365/claude-sonnet-5(chat)_640k` fixed
+a one-line bug in 3 turns, 69 s, both calls through `functions__exec`, its chain of thought shown in
+Codex as reasoning; that chain of thought also noted `functions__exec` "isn't in my real tool list", and
+the model called it anyway. The proxy now reads copilot-api's `m365/<id>` names as `<id>`, so the app's
+catalog and saved threads carry over unchanged.
+
+### H74a — is the wait the Windows sandbox's setup, paid once per `CODEX_HOME` or once per workspace? 🔴
+**Prediction:** a second new workspace with the same `CODEX_HOME` starts its first command at once, and
+`-s danger-full-access` (no sandbox) does in a new `CODEX_HOME`. **Falsified** if the first command waits
+minutes either way. **Probe:** `codex exec` on a trivial task in each case, timing the call against its
+`function_call_output` in the rollout.
+
+## 75. Dec 3 2026 — what runs Cowork and Code, where their files go, and `m365-copilot-api`
+
+**Question.** The user's hunch: Cowork's agent mode is the GitHub (now Microsoft) Copilot SDK underneath.
+And can Google's gemini-api-cli pattern, a stateless shell CLI plus an agent skill, work on M365? One
+premium account; Opus 5.5; one probe run per backend (n=1) unless noted.
+
+### F222 — Cowork and Code run their agent in `copilot-runtime`, with the Copilot CLI's tools 🟢
+A probe run per backend (Opus 5.5, effort medium; 20.1 and 15.5 credits) had the agent run a fingerprint
+command, write a file and list its tools. In Cowork's container, `ps -eo pid,ppid,comm` showed
+`aether-orchestr` (pid 130) → `copilot-runtime` (1403) → `bash` (1572) → `ps`, and beside them `rclone`
+(×3), `aether-zipfs-mo` with `fusermount3`, `aether_office_z`, `nginx`, `msiAtlasAdapter`, `qtr` and
+`Microsoft.Power`; Azure Linux 3.0, user `cowork`, working directory `/mnt/workspace`, no `claude`,
+`copilot`, `node` or `python3` on `PATH`. (Code's agent refused that command over its `node --version`.)
+The agent's list of its own tools was the same on Cowork and Code, name for name: `bash`, `read_bash`,
+`stop_bash`, `list_bash`, `view`, `create`, `edit`, `skill`, `read_agent`, `list_agents`, `write_agent`,
+`grep`, `glob`, `task`, `web_fetch`, `web_search`, `ExecuteSql`, `tool_search_tool`, plus Outlook, Teams,
+SharePoint/OneDrive, Power BI, App Builder, memory and browser tools it loads on demand. That is the
+GitHub Copilot CLI's tool set, and `copilot-runtime` is the name the Copilot SDK gives its standalone
+runtime (microsoft/copilot-sdk README: "run `copilot-runtime --server` yourself"; "GitHub Copilot SDK is
+becoming Microsoft Copilot SDK, the programmable interface for the Microsoft Copilot harness, the shared
+agent foundation used across Microsoft and GitHub products"). `ps` cuts names at 15 characters, so the
+binary's full name may be longer. The wire keeps the older names: the run's `ts` events called all three
+calls `Bash` (on Nov 22 also `mcp__core__web_search` and `mcp__core__web_fetch`, Claude Code's naming,
+§60 F163), `cv.wid` names the worker pool `VPool-aethercopilotorchestrator-…`, and `GET /v1/models` gives
+every model `orchestrator_type: "copilot"`, the suffix of Cowork's `model=<id>:copilot`. With F136 (the
+Code tab's local sessions are `copilot.exe --server --stdio`), the hunch holds on both sides: the agent
+is the Copilot SDK runtime. The Claude Cowork lineage Microsoft announced in March ("the technology that
+powers Claude Cowork") shows in the event schema and in the runtime's document skills (`pdf`, `docx`,
+`xlsx`, `pptx`, from `GET /v1/skills`). Promoted to
+[API doc §14](m365-copilot-api.md#14-the-agent-runtime--cowork-and-code-nov-2026).
+
+**H75a (open).** Does the runtime take another orchestrator after the colon (`model=opus-5.5:<other>`), and
+would that be the older harness? A message the runtime refuses costs nothing. **Probe:** send one with a
+made-up suffix and one with `claude`, and read the 400 or the `ts` names.
+
+### F223 — a Cowork task's files are in the user's OneDrive, and Graph reads them; a Code task had none 🟢
+`GET /v1/tasks/live/detail?sessionId=<key>` gives the task's folder (`snapshot.odFolderDriveId`,
+`odFolderItemId`) beside `activeModel`, `costCredits` and `reasoningEffort`. A Cowork run that uploaded
+`sales.csv` and was asked for `summary.docx` left `input/sales.csv` and `output/summary.docx` (37,076
+bytes, made with `CreateArtifact` and `EditArtifact`) in that folder, and Graph listed and downloaded both
+with the proxy's own Graph token (`.default`, `Files.ReadWrite.All`); the document held the four regions'
+growth as asked. A follow-up in the same task (`--session`) edited it in place, and the new copy downloaded
+with a fourth bullet. Deleting the task left the folder and both files in OneDrive (Graph answered 200 for
+the folder after the task's `DELETE`), and so did the `analyze` task's (its `input/sales.csv`): uploads
+outlive their task. The upload itself lands in the container (`workspace_url:
+file:///mnt/workspace/input/<name>`, and a runtime `file_id` that Graph doesn't know), and the live detail
+names the folder late: right after an upload-only `analyze` run `odFolderDriveId` was empty, and it
+appeared 6 minutes later, when the container idled (n=1); after the `.docx` run it was there within
+minutes. So `m365-copilot-api` deletes the folder with the task (`analyze`, runtime `generate`, `--rm`,
+`agent delete --files`) only when the detail already names it, says which uploads stay otherwise, and
+downloads a run's documents from the `context:file?itemId=…&driveId=…` links in its reply, which are
+there at once. Deleted folders go to the recycle bin. The runtime's own `GET /v1/files?path=…` answered
+403 `PATH_NOT_SERVABLE` ("cannot be
+served without a file_id"). A Code task had no folder at all: asked to save `fizzbuzz.py` for download, its
+agent ran `CopyArtifact` and said the copy was "on hold until the workspace restore finishes"; nothing
+arrived in the next minutes (n=1). Code's `x-container-config` has no `durableArtifactsEnabled`, which
+Cowork's sets; that the flag is the difference is an inference. Two more facts from Dec 4: the task folders'
+drive is the user's own OneDrive (`/me/drive`), so a client can check that a `context:file?…` link points
+into the task's folder and not into a drive shared with the user; and the upload takes flat file names only,
+no folders (`src__a.ts` for `src/a.ts`). Promoted to
+[API doc §14](m365-copilot-api.md#14-the-agent-runtime--cowork-and-code-nov-2026).
+
+### F224 — what those runs cost 🟢
+Copilot credits per run (the run's `cq` events; Opus 5.5, effort high unless noted):
+
+| run | backend | tool calls | credits |
+|---|---|---|---|
+| fingerprint probe (medium) | Cowork / Code | 3 / 2 | 20.1 / 15.5 |
+| Word summary of a 5-line CSV (upload, `summary.docx`) | Cowork | 9 steps | 61.1 |
+| follow-up: add a bullet to that document | Cowork | 6 | 74.9 |
+| one question over the CSV (`analyze`) | Cowork | 4 | 16.2 |
+| one-sentence Word document, fresh task (`--download --rm`) | Cowork | 4 | 42.2 |
+| FizzBuzz script, run, output in the reply | Code | 1 / 4 | 11.0 / 14.4 |
+
+The monthly budget (`/v1/entitlement`) read 993,820 of 1,000,000 before and after: it moves in batches
+(F138).
+
+### `m365-copilot-api` — the gemini-api-cli pattern on M365
+[`m365-copilot-api`](https://github.com/andyzengmath/m365-copilot-api) (its own repository, built on this
+one's `core` and `proxy-lib`) is a CLI in gemini-api-cli's shape: porcelain commands (`generate`, `analyze`, `image`),
+managed-agent tasks (`agent run [--background] | status [--wait] | list | files | download | delete`, with
+`--session` for follow-ups where gemini-api has `--previous-interaction-id`), `models --live`, `whoami`,
+`install-skill` (the same harness directories as gemini-api's, plus pi), `--usage` (the surface as JSON),
+`--dry-run`, `-o json`, `--agent-mode` and exit codes 0/1/2/3. Chat goes through proxy-lib's `createApp()`
+in process (or `--proxy`); Cowork and Code go straight to the runtime, files by Graph. Each backend
+defaults to the best model it has, credits or not (Dec 4). The default runtime model is the best the live
+catalog lists (Fable, then Opus 5.5, GPT-6.2 Astra, Sonnet 5.5, GPT-6.2 Sol; Opus 5.5 while no Fable is
+listed), at effort xhigh since Dec 4 (high before; the runtime's own default is medium; two code reviews on
+Code at high cost 227 and 265 credits a task). On Dec 4 Chat defaulted to `claude-fable`, which spends
+Copilot credits (§45 F122); the defaults move with what M365 offers, and the CLI's README lists the current
+ones. The first default, `gpt-6.2-sol`, draws a daily and weekly allowance on a premium
+account (§66 F186; that account's read 24 of 40 and 58 of 75 on Dec 4), and for a few hours the default
+was `gpt-5.5-think-deeper`, which costs nothing. The documents a reply links to are only the model's
+claims, so `--download` takes one only once Graph shows it in the task's `output/` folder in the user's own
+OneDrive (F223), saves it under Graph's name, refuses hidden paths
+and keeps an existing file unless `--force`. A stream that drops while `agent run` or `agent status --wait`
+follows a run is subscribed again from the message, and the replayed events (`seq:N`) are skipped, as the
+proxy's `RuntimeTurn` does. `review` (Dec 4) has Code review a change with the user's code-review skill:
+the diff, the changed files after the change and the skill's guides for its languages go up as uploads
+(flat names, F223), and the prompt points the agent at `SKILL.md`
+and the skill's template. Its first version reviewed itself (+669 −10, 11 files): Opus 5.5 at xhigh, 9
+minutes, 16 tool calls, 223 credits. The agent read the skill's guides and the files, checked each claim
+against git in a scratch repository, and found real faults in the CLI, which its repository fixed. A second
+round in the same task (`--session`, 6 minutes, 242 credits) went through each earlier finding and said which
+were fixed, and found two new ones.
+Verified live on Dec 3: `whoami`, `models --live`, `generate` on Chat (`gpt-6.2-sol`),
+`agent run --background -i` then `agent status --wait`, `agent files`, `agent download`, `--session` with
+`--download`, `analyze -o json`, `agent run --backend code --rm`, `image`, `agent delete`.

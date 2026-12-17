@@ -8,7 +8,7 @@ Use Microsoft 365 Copilot as an LLM backend for OpenAI-compatible coding agents 
 
 M365 Copilot uses a SignalR WebSocket protocol, not the OpenAI API. This project translates between the two:
 
-1. **Standalone proxy** — HTTP server with `/v1/chat/completions` and `/v1/models` endpoints. Works with any OpenAI-compatible client (pi, OpenClaw, etc.).
+1. **Standalone proxy** — HTTP server with `/v1/chat/completions` and `/v1/models` endpoints. Works with any OpenAI-compatible client (pi, OpenClaw, etc.). It also serves the Responses API (`/v1/responses`) for Codex and the Anthropic Messages API (`/v1/messages`) for Claude Code.
 2. **OpenClaw plugin** — Config generator + setup CLI for OpenClaw's provider system.
 
 ### Tool calling
@@ -352,19 +352,37 @@ and on startup deletes what a stopped proxy left; `M365_SAVE_HISTORY=1` keeps th
 
 ### 5a. Use with Claude Code or Codex
 
-Neither speaks this API directly: Claude Code only speaks Anthropic Messages, and Codex
-only the Responses API. Put [copilot-api](https://github.com/caozhiyuan/copilot-api) in
-front of the proxy as a translator. Run the proxy on another port (`m365-proxy 4143`) and
-add it to copilot-api as an `openai-compatible` provider. Then point Claude Code
-(`ANTHROPIC_BASE_URL`) or Codex (`wire_api = "responses"`) at copilot-api, and give
-Claude Code a lean toolset (`--tools "Bash,Read,Edit,Write"`), and start the proxy with
+Point them straight at the proxy. Claude Code speaks Anthropic Messages, which the proxy serves
+on `/v1/messages`: set `ANTHROPIC_BASE_URL=http://127.0.0.1:4143` and a model ID such as
+`claude-sonnet-5`. Codex speaks the Responses API, served on `/v1/responses`: a provider with
+`base_url = "http://127.0.0.1:4143/v1"` and `wire_api = "responses"`. The proxy also serves Codex's
+model catalog on `/v1/models` (Codex fetches it with `model_catalog_url`), so Codex gets a short brief
+instead of its own ~40k-character prompt, direct tools and context windows M365 keeps. A setup moved
+off copilot-api keeps its `m365/<id>` model names, the Codex app included. Give Claude
+Code a lean toolset (`--tools "Bash,Read,Edit,Write"`) and start the proxy with
 `M365_HARNESS_PROMPT=lean`: without it, M365's models often refuse to act as these harnesses. First
-live runs: Claude Code 6/6 on `claude-sonnet-5` with it, Codex 2/3. For GPT, Codex solved 7/7 on
-`gpt-6.1-sol` over StreamHub (see [StreamHub](#streamhub-the-new-web-clients-transport));
-without the tool agent GPT models need `M365_FRAMING_VARIANT=relay_batch` and
-`M365_NO_CODE_INTERPRETER=1`. Full setup, what the proxy does
+live runs (through [copilot-api](https://github.com/caozhiyuan/copilot-api), which still works as a
+translator in front of the proxy): Claude Code 6/6 on `claude-sonnet-5` with it, Codex 2/3. For GPT,
+Codex solved 7/7 on `gpt-6.1-sol` over StreamHub (see
+[StreamHub](#streamhub-the-new-web-clients-transport)); without the tool agent GPT models need
+`M365_FRAMING_VARIANT=relay_batch` and `M365_NO_CODE_INTERPRETER=1`. Full setup, what the proxy does
 for these clients, and the known limits are in [docs/claude-code-codex.md](docs/claude-code-codex.md);
 a step-by-step install from scratch, Windows and macOS, is [docs/setup.md](docs/setup.md).
+
+### 5b. Use from the shell: `m365-copilot-api`
+
+To use M365 *beside* your agent rather than as its model, the `m365-copilot-api` CLI
+([andyzengmath/m365-copilot-api](https://github.com/andyzengmath/m365-copilot-api), after Google's
+[gemini-api-cli](https://github.com/google-gemini/gemini-api-cli)) runs Chat, Cowork and Code
+from the shell with no proxy running. It builds on this repository's `core` and `proxy-lib` (a git
+submodule there) and signs in with the proxy's credentials. `m365-copilot-api install-skill` teaches
+Claude Code, Codex, GitHub Copilot and pi when to call it: a second model's review (`m365-copilot-api
+generate`), a full code review by the Code agent following your code-review skill (`review`), questions
+over PDFs and Office files (`analyze -i`), and tasks for the Cowork agent whose Word, Excel and
+PowerPoint files it downloads (`agent run … --download`). Its defaults, the best model of each backend
+([Models](https://github.com/andyzengmath/m365-copilot-api#models)), need a premium Copilot seat and
+spend Copilot credits ([Costs and limits](https://github.com/andyzengmath/m365-copilot-api#costs-and-limits));
+on Chat, `-m gpt-5.5-think-deeper` costs nothing extra.
 
 ### 6. Run on NixOS (systemd service)
 
@@ -413,7 +431,7 @@ without NixOS: `nix run github:cramt/m365-copilot-proxy -- 4141`.
 | `gpt-6.2` | Gpt_62_Chat (paid scenario) | GPT-6.2 ("GPT-6.2" in the web UI's model selector). **Premium accounts only**: a non-premium one is refused it by licence. Sent on the paid scenario, where it identifies itself as GPT-6.2; on the included scenario the same tone identifies itself as the GPT-5 chat model (see below). Uses the tool agent; on a premium account its turns lowered no metering key. Defaults to `relay_batch`: 20/20 on the bench at 2.15 turns per task (relay: 2.65), 10/10 driving real pi at 3.0 turns per run (relay: 5.1), with the agent on a premium account (see below) |
 | `gpt-6.2-sol` | Gpt_62_Sol_Reasoning | GPT-6.2 Sol ("GPT-6.2 Sol" in the web UI, since 2026-11-17). Serves on the included scenario. Defaults to `relay_batch`, not yet benched; Codex 3/3 over StreamHub ([hypotheses §45](docs/hypotheses.md)). On a premium account tested on 2026-11-28 each turn spent one from a budget of 40 a day and 75 a week, on Chathub and StreamHub alike; the proxy reports what is left as `usage.x_m365_gpt62sol_daily_remaining` / `x_m365_gpt62sol_weekly_remaining` on Chathub turns (StreamHub turns report none) ([hypotheses §66](docs/hypotheses.md)) |
 | `gpt-6.2-astra` | Gpt_62_Astra_Reasoning | GPT-6.2 Astra (marked "Uses credits" in the web UI): **its turns are charged to the user's Copilot credits.** Serves on the included scenario. Defaults to `relay_batch`, not yet benched |
-| `gpt-6.3-astra` | Gpt_63_Astra_Reasoning | GPT-6.3 Astra (not in the web UI's model selector). **Premium accounts only**: a non-premium one is refused it by licence. Serves on the included scenario, with the tool agent; on a premium account its turns lowered no metering key. Defaults to `relay_batch`: 20/20 on the bench at 2.10 turns per task (relay: 2.85), 10/10 driving real pi, with the agent on a premium account (see below) |
+| `gpt-6.3-astra` | Gpt_63_Astra_Reasoning (paid scenario) | GPT-6.3 Astra ("GPT-6.3 Astra" in the web UI for an account with Copilot credits, which it uses). **Premium accounts only**: a non-premium one is refused it by licence. Takes `reasoning_effort` low … max as its thinking level (the web UI's default is medium); sent on the paid scenario, since the included one doesn't work problems out (see below). **It reasons only for an account billed in Copilot credits**, whose metering map has `GPT63AstraQuery*` keys (`node scripts/metering.mjs`): elsewhere it answers in seconds without working problems out, at every level. One turn reads about 1M tokens, but a conversation keeps what the other GPT-6.x models keep. Uses the tool agent. Defaults to `relay_batch`: 20/20 on the bench at 2.10 turns per task (relay: 2.85), 10/10 driving real pi, with the agent on a premium account |
 | `gpt-6-astra` | Gpt_6_Astra_Reasoning (paid scenario) | GPT-6 Astra, also charged to Copilot credits. **Needs a paid/premium Copilot seat**: the included scenario gives M365's canned apology. The web UI replaced it with GPT-6.2 Astra on 2026-11-17. Defaults to `relay_batch`, not yet benched |
 | `gpt-5.6-think-deeper` | Gpt_5_6_Reasoning | GPT-5.6 reasoning ("GPT-5.6 Sol Think deeper" in the web client's model selector) — 27/30 on the bench, tied with `gpt-5.5-think-deeper`. Defaults to the `relay_batch` framing, which ends its give-ups in pi ([hypotheses §58](docs/hypotheses.md)) |
 | `gpt-5.6` / `gpt-5.6-quick` | Gpt_5_6_Chat | GPT-5.6 fast ("GPT-5.6 Sol Quick response" in the web client's model selector). **Weak at tool calling** — 7/30 on the bench (see below) |
@@ -429,7 +447,7 @@ without NixOS: `nix run github:cramt/m365-copilot-proxy -- 4141`.
 | `claude-opus` / `claude-opus-5.5` | Claude_Opus (paid scenario) | Claude Opus 5.5. **Needs a paid/premium Copilot seat** and has a small separate quota: 40 turns a day (see below). 10/10 on the bench with `relay`; defaults to `relay_batch`. `claude-opus-5` is kept as an alias |
 | `claude-opus-4.8` | Claude_Opus (included scenario) | Claude Opus 4.8. **Premium accounts only**, but **no** priority-access quota. With its default `relay_batch` framing and the tool agent: 30/30 on the bench at 2.5 turns per task, 10/10 driving real pi. `claude-opus-4.5` is kept as an alias (it was Opus 4.5 until October 2026) |
 | `claude-auto` | Claude_Auto (paid scenario, over StreamHub) | Self-identifies as Claude Opus 5.5. **Premium accounts only.** Its StreamHub turns aren't counted in Opus's 40-a-day quota, so the proxy always sends it over StreamHub, whatever `M365_TRANSPORT` says (see below). Agent-less, `relay_batch`: 10/10 on the bench, 5/5 driving real pi |
-| `claude-fable` / `claude-fable-5.1` | Claude_Fable | Claude Fable 5.1 ("Fable 5.1" in the web UI, marked "Uses credits"): **its turns are charged to the user's Copilot credits.** Serves on the included scenario, agent-less like every Claude but Opus. Defaults to `relay_batch`, not yet benched; Claude Code and Codex 3/3 each over StreamHub ([hypotheses §45](docs/hypotheses.md)) |
+| `claude-fable` / `claude-fable-5.1` | Claude_Fable | Claude Fable 5.1 ("Fable 5.1" in the web UI, marked "Uses credits"; "Fable 5.2" there since Dec 2026): **its turns are charged to the user's Copilot credits.** Takes `reasoning_effort` low … max as its thinking level (the web UI's default is high), though what the level changes hasn't been measured on this tone, on either scenario. On a premium account not billed in credits it identified itself as a GPT model on every route. Serves on the included scenario, agent-less like every Claude but Opus. Defaults to `relay_batch`, not yet benched; Claude Code and Codex 3/3 each over StreamHub ([hypotheses §45](docs/hypotheses.md)) |
 | `gpt-5.4` / `gpt-5.4-quick` | Gpt_5_4_* | GPT-5.4 |
 | `gpt-5.3` / `gpt-5.3-think-deeper` | Gpt_5_3_* | GPT-5.3 |
 | `gpt-5.2` / `gpt-5.2-think-deeper` | Gpt_5_2_* | GPT-5.2 |
@@ -560,14 +578,38 @@ still looks around in it on about a quarter of tasks — harmless, but on a non-
 `gpt-6.1-sol` is the tidier of the two. It also shows the included scenario's GPT-6.1 Sol isn't GPT-6
 Sol under a new name. Details: [hypotheses §29](docs/hypotheses.md).
 
-### GPT-6.3 Astra (`gpt-6.3-astra`) — premium accounts only, and the `relay_batch` framing
+### GPT-6.3 Astra (`gpt-6.3-astra`) — premium accounts only, its thinking level, and the `relay_batch` framing
 
-The tone is `Gpt_63_Astra_Reasoning`. The web client's model selector doesn't list it (Dec 14 2026),
-and like the other GPT-6.x tones it identifies itself as the GPT-6 reasoning model. Only a premium
-account can use it: a non-premium one is refused it by licence, with the tool agent or without it. The
-proxy routes it on the included scenario and attaches the tool agent to tool requests. On a premium
-account tested on Dec 14 its turns lowered no metering key on any route, and that account's metering
-map has no key for it, so there is no allowance for the proxy to report.
+The tone is `Gpt_63_Astra_Reasoning`, and like the other GPT-6.x tones it identifies itself as the GPT-6
+reasoning model. Only a premium account can use it: a non-premium one is refused it by licence, with the
+tool agent or without it. The web client's model selector didn't list it on Dec 14 2026; on Dec 15 it
+listed "GPT-6.3 Astra" for an account billed in Copilot credits, marked as using them. On a premium
+account tested on Dec 14 its turns lowered no metering key on any route; on the account with credits the
+metering map has `GPT63AstraQuery*` keys at 0, and its turns are served all the same.
+
+**`reasoning_effort` sets its thinking level.** The selector offers `low`, `medium` (its default), `high`,
+`xhigh` and `max`, and sends the choice beside the model's tone; the proxy sends a request's
+`reasoning_effort` the same way (Codex's `ultra` as `max`), and nothing when the request has none. Responses
+`reasoning.effort` and Anthropic `output_config.effort` set it too, on the proxy's own `/v1/responses` and
+`/v1/messages` or through a gateway such as copilot-api. On a counting problem it had to work out, it reasoned for 87–101 s at
+`max` and got it right 4 times of 4; at the default it took 60–69 s and got it wrong twice; at `low` it
+sometimes ran code in its own sandbox instead. On Chathub's included scenario, where the proxy first sent
+it, the same tone answered in about 5 s without working the problem out, at every level, so the proxy
+sends it on the paid scenario; StreamHub's `officeweb` serves the model that reasons too.
+
+**Only an account billed in Copilot credits got the model that reasons.** On a premium account without
+credits, whose model selector doesn't list GPT-6.3 Astra and whose metering map has no `GPT63AstraQuery*`
+keys, the tone answered the same problem in 4–10 s without working it out, at `low`, the default and `max`,
+on the paid scenario and over StreamHub alike. It still served there, needle turns and tool loops included.
+Check an account with `node scripts/metering.mjs` (the keys) or `node scripts/chathub-tones.mjs` (the
+selector's items) before relying on its thinking level.
+
+**One turn reads about 1M tokens; a conversation keeps about 270k.** It answered a message of 2.6M
+characters (1,009,188 o200k tokens) whole, where the other GPT-6.x tones refuse about 290k. But M365 didn't
+keep a 900k-character opening for the next turn, and with the history sent as the proxy's 400 kB parts it
+lost the first part's content, as it does for the other GPT-6.x models. So `/v1/models` keeps its `_272k`
+label. A single request can still get the long window: with `M365_TURN_CHUNK_BYTES=0` the proxy sends it
+whole, which a one-off prompt with no follow-up can afford.
 
 **It defaults to `relay_batch`.** With the agent, on a premium account and the included scenario, the
 framings that put the instructions in a `<system>` block gave up on 6 of 50 bench tasks ("I can't access
@@ -576,7 +618,7 @@ framings written as the user's own request did neither. `relay_batch` and `relay
 the bench and 10/10 runs driving real pi, and `relay_batch` took fewer turns: 2.10 per bench task against
 2.85, and 3.0 per pi run against 3.5. The model sent no chain of thought in any of these turns or in the
 probes without the agent, so a client gets no `reasoning_content` from it. Details:
-[hypotheses §70](docs/hypotheses.md).
+[hypotheses §70, §73](docs/hypotheses.md).
 
 ### GPT-6.2 (`gpt-6.2`) — premium accounts only, the paid scenario, and the `relay_batch` framing
 
@@ -774,7 +816,10 @@ model there is labelled `_885k` ([hypotheses §48 H48a](docs/hypotheses.md)).
   credits only by picking a `(cowork)` or `(code)` model.
 - `M365_DEFAULT_BACKEND=cowork` sends an ID without parentheses (`claude-sonnet-5.5`) to that backend
   when it serves the model; other IDs stay on Chat.
-- On the runtime the proxy sends a long history whole, passes `reasoning_effort`, skips Chat's tool
+- On the runtime the proxy sends a long history whole, passes `reasoning_effort` (as a level the model
+  takes, by the live catalog's `supported_effort_levels`: one it doesn't take goes as the nearest it takes
+  below, so GPT-6.2 Sol stops at `xhigh`; Codex's `ultra`, its level above `max`, goes as the model's
+  highest), skips Chat's tool
   agent and throttle budget, and reports the turn's credits as `usage.x_m365_credits`.
 - The runtime lists each conversation as a task in your Cowork or Code sidebar (in the Copilot app's
   **Recent** list too) until it's deleted; there's no temporary mode as on Chat. So the proxy deletes the
@@ -987,7 +1032,8 @@ not an exemption from your organization's Conditional Access policy.
 | `HOST` / `NITRO_HOST` | Address the standalone `m365-proxy` binds. Default `127.0.0.1`; `0.0.0.0` listens on every interface. Anyone who reaches the port spends your M365 account, so pair that with `M365_PROXY_KEY`. |
 | `M365_PROXY_KEY` / `M365_PROXY_KEY_FILE` | When set, every request except `GET /health` must send the key as `Authorization: Bearer <key>` or `x-api-key: <key>` (401 otherwise). pi and openclaw send their configured `apiKey` that way. The NixOS module's `apiKeyFile` sets the file variant. |
 | `M365_CORS_ORIGIN` | Comma-separated browser origins allowed to call the proxy, or `*` for any. Unset, no CORS headers are sent and any request with an `Origin` header gets a 403, which stops web pages (including DNS-rebinding ones) from driving your account. CLI clients send no `Origin` and are unaffected. |
-| `M365_MAX_REQUEST_BYTES` / `M365_REQUEST_BODY_TIMEOUT_MS` | Limits on a `POST /v1/chat/completions` body: the most bytes the proxy reads (default `33554432`, 32 MiB) and the most time it waits for all of it (default `30000` ms). A longer or slower body gets a 413 or 408; invalid UTF-8 or JSON gets a 400. |
+| `M365_MAX_REQUEST_BYTES` / `M365_REQUEST_BODY_TIMEOUT_MS` | Limits on a `POST` body (`/v1/chat/completions`, `/v1/responses`, `/v1/messages`): the most bytes the proxy reads (default `33554432`, 32 MiB) and the most time it waits for all of it (default `30000` ms). A longer or slower body gets a 413 or 408; invalid UTF-8 or JSON gets a 400. |
+| `M365_CODEX_INSTRUCTIONS_FILE` / `M365_CODEX_CONTEXT_WINDOW` / `M365_CODEX_TOOL_MODE` / `M365_CODEX_SHELL_TYPE` / `M365_CODEX_APPLY_PATCH` | The Codex model catalog `/v1/models` serves to Codex (a `codex…` user-agent or `?client_version=`): a file whose text replaces the short brief every model gets as its instructions; one context window for every model (default 450,000 for Claude and 225,000 for the rest, capped by a Chat backend ID's measured window, or a Cowork/Code ID's measured window); and the entries' `tool_mode` (default `direct`), `shell_type` (default `shell_command`) and `apply_patch_tool_type` (default `freeform`). See [docs/claude-code-codex.md](docs/claude-code-codex.md). |
 | `M365_HARNESS_PROMPT` | For Claude Code and Codex user-agents only: `off` (default) sends their prompts as they are; `clean` drops what M365's models read as an injection — Anthropic's billing header, the "You are Claude Code / a Claude agent, built on Anthropic's Claude Agent SDK / a coding agent running in the Codex CLI" lines, and `<system-reminder>` blocks (model ID, token budget, git attribution; the environment and date ones are unwrapped); `lean` also cuts each tool description to ~700 characters. Sonnet 5 in Claude Code went from 0/3 to 3/3 with `lean` ([docs/claude-code-codex.md](docs/claude-code-codex.md), [hypotheses §39](docs/hypotheses.md)). |
 | `M365_INJECT_REPLY_TOOL` | Set to `1` to add a synthetic `reply` tool to the tools that the prompt shows (the `reply_tool` framing variant does the same). A model that uses it writes a prose answer in a ```` ```reply ```` block, and the proxy passes the block's text on as the assistant's text, with the text beside the block and the code blocks inside it. The calls are read in the rest of the reply, so an example inside a block that the model closed is not run. Where a tool block could be a call or a part of a block's text (a block that never closed, a bare ```` ``` ```` line after the call, or a sample between bare ```` ``` ```` lines inside a block), the proxy asks the model once, as for a tool block that it can't read (`M365_NO_FENCE_RETRY`), which costs an upstream turn; with that re-ask off it reads the reply as without the option. A reply with more than 64 ```` ```reply ```` opening lines is read as without the option too. The text of a block before a tool call is the text beside that call (`content`), by the rules for that text without the option: all of it when the block holds no code block, and otherwise what follows its last one, up to 800 characters. Nothing is added to a request without tools, and a request's own tool named `reply`, in any letter case, stays that request's. Adds one tool to the prompt (watch the Disengaged threshold). With the fenced format, `claude-sonnet` wrote 52 of 53 prose answers in the block, `claude-opus-4.8` 23 of 23 and `gpt-5.5-think-deeper` 1 of 12 (Dec 1–2 2026, [hypotheses §69](docs/hypotheses.md)). The 5/5 of [§1.1](docs/hypotheses.md) was measured on June 9 2026 with the JSON format. |
 | `M365_NO_CONFAB_RETRY` / `M365_CONFAB_RETRIES` | M365's chat model sometimes produces prose instead of a tool call when it should act — either confabulating an inability ("I can't access the files, please paste them") **or** claiming a completion it never did ("I've replaced the README", with no tool call). By default the proxy detects both and re-prompts forcefully **in the same conversation** (`M365_CONFAB_RETRIES`, default `1`) to force a real action. Set `M365_NO_CONFAB_RETRY=1` to disable. |
