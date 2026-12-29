@@ -296,12 +296,15 @@ function replyKey(m: ParsedMessage | undefined): string | null {
  * also when the whole of that reply ran (hypotheses §69 F194).
  */
 const TRAILING_NOTE_CHARS = 120;
-export function executedOnlyFirstNote(fabricated: boolean, droppedCalls: number, trailingChars = 0, afterQuestion = false): string | null {
+export function executedOnlyFirstNote(fabricated: boolean, droppedCalls: number, trailingChars = 0, afterQuestion = false, passedCalls = 1): string | null {
   const reply = afterQuestion ? "your reply before that note" : "your previous reply";
   // Each note starts with "only": after a question it follows the sentence about the block that was asked about.
   const only = (rest: string): string =>
     afterQuestion ? `(Note: the tool block that the last note asked about was not run. Only ${rest}` : `(Note: only ${rest}`;
   if (fabricated) {
+    if (passedCalls > 1) {
+      return only(`the tool calls in ${reply} were actually run. Disregard the <tool_response> you wrote yourself. Here are the real outputs:)`);
+    }
     return only(`the first tool call in ${reply} was actually run. Everything you wrote after it, including the <tool_response> you wrote yourself, did not happen. Here is the real output of that first call:)`);
   }
   const speculated = trailingChars >= TRAILING_NOTE_CHARS;
@@ -309,6 +312,12 @@ export function executedOnlyFirstNote(fabricated: boolean, droppedCalls: number,
     const rest = droppedCalls === 1 ? "the other one was not" : `the other ${droppedCalls} were not`;
     const tail = speculated ? " Anything you wrote after it was written before its result existed." : "";
     return only(`the first of the ${droppedCalls + 1} tool calls in ${reply} was run; ${rest}.${tail} Here is the real output of the first one:)`);
+  }
+  if (passedCalls > 1) {
+    if (speculated) {
+      return only(`the tool calls in ${reply} were acted on. Anything you wrote after the last call was written before the results existed. Here are the real outputs:)`);
+    }
+    return afterQuestion ? `(Note: the tool block that the last note asked about was not run. The tool calls in ${reply} were run. Here are their real outputs:)` : null;
   }
   if (speculated) {
     return only(`the tool call in ${reply} was acted on; anything you wrote after it was written before its result existed. Here is the real output of that call:)`);
@@ -1242,8 +1251,9 @@ export async function handleChatCompletion(
   const officeApp = officeAgentFor(route.backend);
   // What the degradation backoff counts (core auth-recovery.ts). An empty reply is the sign of the `chat`
   // backend's thread-rate throttle only. A turn refused by the account's throttle counts from that backend
-  // and from an Office app's agent alike, since the two are under one (§78 F238), and an answer on either
-  // ends the count. The agent's other throttles are a scenario's or a model's.
+  // and from an Office app's agent alike: the `chat` backend and Word's agent are under one (§78 F238), and a
+  // throttle on the turns of Excel's agent has not been seen (§82). An answer on either ends the count. The
+  // agent's other throttles are those of a scenario or of a model.
   const noteOutcome = (throttled: boolean, cid: string) => { if (chat) noteRequestOutcome(throttled, cid); };
   const noteThrottled = (result: { errorCode?: string }, cid: string) => { if (chat || (officeApp && result.errorCode === OFFICE_AGENT_USER_THROTTLED)) noteRequestOutcome(true, cid); };
   const noteAnswered = (cid: string) => { if (chat || officeApp) noteRequestOutcome(false, cid); };
@@ -1490,7 +1500,8 @@ export async function handleChatCompletion(
   // turn (turn-budget.ts, hypotheses §37). A pi session is one long thread, but
   // every turn in it draws on the same bucket as a bench sweep (F58), so a busy
   // enough session runs it dry and then sits out a throttle of about an hour.
-  // The turns of an Office app's agent take from it too (§78 F238).
+  // The turns of Word's agent take from it too (§78 F238), and the proxy counts
+  // the turns of Excel's agent on it.
   // Every upstream turn passes here, the forcing retries and a long turn's parts
   // included; run() calls the same wait before its reconnect. An unstreamed
   // request gets one allowance for all of them: its client gives up on headers
@@ -2244,7 +2255,6 @@ export async function handleChatCompletion(
     // after it is an invented result (see truncateAtFabricatedToolResponse).
     // `cutFabricated` reflects the attempt whose text is finally used.
     let cutFabricated = false;
-    let droppedCalls = 0;
     const stopAtFabricatedResult = (raw: string): string => {
       const cut = truncateAtFabricatedToolResponse(raw, tools.own, tools.shown);
       cutFabricated = cut !== raw;
@@ -2291,7 +2301,12 @@ export async function handleChatCompletion(
     // the text ahead of the block that it names is what the model wrote ahead of that block. The
     // reply as written is one JSON object, which would go out whole as the text beside the call.
     const unread = twoWays || parsed.hasToolCalls || envFlag("M365_NO_FENCE_RETRY") ? null : unreadableToolCall(outside, body.tools, raw);
-    const unreadable: Asked | null = twoWays ?? (unread && first.jsonAnswer ? { ...unread, ahead: outside.slice(0, Math.max(0, unreadableToolCallAt(outside, body.tools, raw))) } : unread);
+    // Use the damaged block's position, since an earlier fence may just be
+    // an example. Only slice where the offsets refer to the user's text:
+    // removing synthetic reply blocks can leave the visible prose elsewhere.
+    const unreadable: Asked | null = twoWays ?? (unread && (first.jsonAnswer || outside === raw)
+      ? { ...unread, ahead: outside.slice(0, Math.max(0, unreadableToolCallAt(outside, body.tools, raw))) }
+      : unread);
     if (unreadable) {
       log.info(`A \`\`\`${unreadable.name} call couldn't be read (${unreadable.reason}) — asking for it again`);
       text = unreadableCallPrompt(unreadable);
@@ -2315,12 +2330,14 @@ export async function handleChatCompletion(
       // the first reply had beside the block in question is then not passed on: its
       // result would go to a conversation that never made that call. The fresh
       // conversation's reply is the model's reply to the request (§69 F194).
-      const moved = parsed.hasToolCalls && session.conversationId !== askedIn;
+      // Even if the first reply had no readable call, its text belongs to
+      // the old conversation and must not replace or introduce the new reply.
+      const moved = session.conversationId !== askedIn;
       releaseReasoning(reread.parsed.hasToolCalls || moved);
       if (reread.parsed.hasToolCalls && !moved) {
         // The call is the answer's. For a block that read two ways, the text
-        // ahead of that block in the first reply is known (parseReply). For a
-        // block that couldn't be read it is looked for there (toolTurnNarration).
+        // ahead of that block in the first reply is known (parseReply). Otherwise
+        // toolTurnNarration uses the known prefix or looks for the block itself.
         // When the answer sends the call that the first reply itself had beside
         // the block in question, the text ahead of that call stays.
         const sameCall = (a: ParsedToolCall, b: ParsedToolCall): boolean => a.function.name === b.function.name && a.function.arguments === b.function.arguments;
@@ -2338,7 +2355,7 @@ export async function handleChatCompletion(
         ({ parsed, judged, text: fullText, measured, acted, leftOut, lineOf } = reread);
         if (agreed.length > 0) parsed = { ...parsed, toolCalls: [...agreed, ...parsed.toolCalls.filter((again) => !agreed.some((call) => sameCall(call, again)))] };
       } else if (moved) {
-        log.info("The question's turn was re-sent in a fresh conversation — passing on that conversation's reply, and not the first reply's call");
+        log.info("The question's turn was re-sent in a fresh conversation — passing on that conversation's reply");
         saidIn = reread.raw;
         saidAhead = reread.ahead;
         ({ parsed, judged, text: fullText, measured, acted, leftOut, lineOf } = reread);
@@ -2471,6 +2488,7 @@ export async function handleChatCompletion(
     // The calls here are the client's own: a ```reply block of the synthetic
     // tool is text (parseReply), and the text of one ahead of the call is sent
     // with it (below).
+    const originalCalls = parsed.toolCalls.length;
     if (parsed.hasToolCalls) {
       // Enforce one tool call per turn unless explicitly opted out. M365 — the
       // reasoning tones especially — batches its whole plan into a single
@@ -2480,7 +2498,6 @@ export async function handleChatCompletion(
       // previous tool_response. Set M365_ALLOW_MULTI_TOOL to restore batching.
       if (!envFlag("M365_ALLOW_MULTI_TOOL") && parsed.toolCalls.length > 1) {
         log.info(`One-call-per-turn: keeping ${parsed.toolCalls[0].function.name}, dropping ${parsed.toolCalls.length - 1} batched call(s)`);
-        droppedCalls = parsed.toolCalls.length - 1;
         parsed.toolCalls = [parsed.toolCalls[0]];
       }
     }
@@ -2508,13 +2525,16 @@ export async function handleChatCompletion(
       // The model's server-side history holds more than what runs; say so on
       // the turn that carries the real result (executedOnlyFirstNote). The text
       // after the call is what follows, in the reply as the model wrote it, the
-      // call that was read: the first one of `acted`. Looked for in the reply as
+      // last call passed on, excluding any dropped calls. Looked for in the reply as
       // written, the first tool block is the fence scanner's: an example in a
       // ```reply block's sample, after which the note would say that text followed
       // a call that had none, or no block at all when words follow `reply` on a
       // block's opening line, and the note would be left out (hypotheses §69 F193).
-      const after = textAfterFirstToolCall(acted, body.tools, { written: fullText, lineOf, leftOut });
-      const notes = [rewriteNote, executedOnlyFirstNote(cutFabricated, droppedCalls, after.length, afterQuestion)].filter(Boolean);
+      // A Windows rewrite also keeps just the first call, even with batching on.
+      const passedCalls = parsed.toolCalls.length;
+      const droppedCalls = originalCalls - passedCalls;
+      const after = textAfterFirstToolCall(acted, body.tools, { written: fullText, lineOf, leftOut }, originalCalls > 1 ? passedCalls : undefined);
+      const notes = [rewriteNote, executedOnlyFirstNote(cutFabricated, droppedCalls, after.length, afterQuestion, passedCalls)].filter(Boolean);
       conv.pendingNote = notes.length ? notes.join("\n") : null;
       const fixed = parsed.toolCalls.map((c) => millisecondArgsFixed(c, body.tools));
       if (fixed.some((c, i) => c !== parsed.toolCalls[i])) log.info("A millisecond argument under 1000 read as seconds (e.g. Bash timeout: 30)");
@@ -2600,13 +2620,24 @@ export async function handleChatCompletion(
   // Estimated token counts (usage.ts): the whole request as the model reads it,
   // and the reply.
   let promptTokens: number | undefined;
-  const usage = (reply: string) => {
+  // The output limit the client asked for. An answer at the output ceiling ends as
+  // "length" and reports this limit as reached: pi reads a "length" stop below the
+  // model's `maxTokens` as a context overflow, drops the answer and compacts, and with
+  // nothing to compact it ends with no answer at all (exit 0, empty output, under
+  // `pi -p`). pi asks for less than `maxTokens` when its context is nearly full, and the
+  // proxy doesn't know `maxTokens`: pi still drops the answer then, and also under
+  // M365_REPORT_USAGE=0, which keeps its zeros.
+  const requestedMax = body.max_completion_tokens ?? body.max_tokens;
+  const usage = (reply: string, finish?: "stop" | "length") => {
     const tokens = reportsUsage()
       ? {
         prompt: (promptTokens ??= estimateTokens(formatMessages(body.messages, tools.shown, body.tool_choice, undefined, framingVariant))),
         completion: estimateTokens(reply),
       }
       : undefined;
+    if (tokens && finish === "length" && requestedMax && requestedMax > 0) {
+      tokens.completion = Math.max(tokens.completion, requestedMax);
+    }
     return buildUsage(lastThrottle, lastContentOrigin, lastMessageType, lastScores, lastTurnCount, lastMetering, tokens, requestCredits, officeApp?.backend);
   };
   // The ID the client asked for (suffixes and all), unless a fallback model answered.
@@ -2625,10 +2656,11 @@ export async function handleChatCompletion(
         usage: usage(callsText(p.toolCalls)),
       });
     }
+    const finish = outputFinishReason(p.measured ?? p.text, chat);
     return jsonResponse(200, {
       id: completionId, object: "chat.completion", created, model: responseModel(),
-      choices: [{ index: 0, message: { role: "assistant", content: p.text, ...thought }, finish_reason: outputFinishReason(p.measured ?? p.text, chat) }],
-      usage: usage(p.text),
+      choices: [{ index: 0, message: { role: "assistant", content: p.text, ...thought }, finish_reason: finish }],
+      usage: usage(p.text, finish),
     });
   }
 
@@ -2644,7 +2676,8 @@ export async function handleChatCompletion(
     async start(controller) {
       const enc = new TextEncoder();
       const send = (obj: unknown) => controller.enqueue(enc.encode(`data: ${JSON.stringify(obj)}\n\n`));
-      const base = { id: completionId, object: "chat.completion.chunk", created, model: responseModel() };
+      // A priority-access fallback can switch models after the initial role chunk.
+      const base = { id: completionId, object: "chat.completion.chunk", created, get model() { return responseModel(); } };
       send({ ...base, choices: [{ index: 0, delta: { role: "assistant" }, finish_reason: null }] });
       // Keepalive: a REAL empty-delta chunk, not an SSE comment. Agents that track
       // stream liveness by data chunks (e.g. Hermes: comments don't reset its
@@ -2733,7 +2766,10 @@ export async function handleChatCompletion(
           const remainder = p.text.startsWith(sent) ? p.text.slice(sent.length) : "";
           if (!p.text.startsWith(sent)) log.info(`Streamed prefix diverged from final text (sent ${sent.length}, final ${p.text.length} chars) — not re-sending to avoid duplication`);
           if (remainder) send({ ...base, choices: [{ index: 0, delta: { content: remainder }, finish_reason: null }] });
-          send({ ...base, choices: [{ index: 0, delta: {}, finish_reason: outputFinishReason(p.measured ?? p.text, chat) }], ...(includeUsage ? { usage: usage(p.text) } : {}) });
+          const finish = outputFinishReason(p.measured ?? p.text, chat);
+          // A "length" answer carries its usage even unasked: pi with supportsUsageInStreaming:false
+          // sends no include_usage, reads the missing usage as 0 output, and drops the answer.
+          send({ ...base, choices: [{ index: 0, delta: {}, finish_reason: finish }], ...(includeUsage || finish === "length" ? { usage: usage(p.text, finish) } : {}) });
         }
       } catch {
         // client likely disconnected mid-emit — nothing more to do
@@ -2799,8 +2835,9 @@ function buildUsage(
   // `x_m365_gpt61sol_*` for GPT-6.1 Sol, `x_m365_gpt62sol_*` for GPT-6.2 Sol,
   // `x_m365_gpt63astra_*` for GPT-6.3 Astra (a non-premium account's map, §70).
   // An Office app's agent (`app`, its backend): what is known to be left of that
-  // app's allowances, `x_m365_word_opus55_*` and so on (§78). They are in Chathub's
-  // maps too, and a response of the `chat` backend names that backend's only.
+  // app's allowances, `x_m365_word_opus55_*`, `x_m365_excel_opus55_*` and so on
+  // (§78, §82). Word's allowances are in Chathub's maps too, and a response of
+  // the `chat` backend names only that backend's allowances.
   for (const [budget, { usageKey, app: ofApp }] of Object.entries(METERED_BUDGETS)) {
     if (ofApp !== app) continue;
     const left = meteredAllowance(metering, budget as MeteredBudget);
@@ -2830,16 +2867,16 @@ function jsonResponse(status: number, body: unknown, headers: Record<string, str
 function priorityAccessResponse(exhaustion: PriorityAccessExhaustion, model: string): Response {
   const retryAfter = secondsUntilReset(exhaustion);
   if (exhaustion.scope === "account") {
-    // An Office app's agent answers all the same, and its turns don't count on the limit (docs/hypotheses.md §78 F241).
+    // An Office app's agent answers all the same, and its turns don't count on the limit (docs/hypotheses.md §78 F241, §82 F250).
     const agents = enabledOfficeAgents().map((app) => `${app.name}'s Copilot agent (the \`(${app.backend})\` models)`);
+    const others = agents.length > 1 ? `, and so do ${agents.slice(0, -1).join(", ")} and ${agents.at(-1)}` : agents.length === 1 ? `, and so does ${agents[0]}` : "";
     return jsonResponse(
       429,
       {
         error: {
           message:
             `M365 Copilot's daily chat limit for this account is used up: every model of the \`chat\` backend is refused ` +
-            `until ${exhaustion.resetsAt.toISOString()} (midnight UTC). Image generation still works` +
-            `${agents.length > 0 ? `, and so does ${agents.join(" and ")}` : ""}. ` +
+            `until ${exhaustion.resetsAt.toISOString()} (midnight UTC). Image generation still works${others}. ` +
             `Upstream said: ${exhaustion.message}`,
           type: "rate_limit_error",
           code: "daily_turn_quota_exhausted",
@@ -2874,8 +2911,8 @@ function priorityAccessResponse(exhaustion: PriorityAccessExhaustion, model: str
  *  the agent's refusal say when it is reset. Word's daily counts were seen to start
  *  again at 00:00 UTC and its weekly ones on Monday, as the `chat` backend's for
  *  Opus do (docs/hypotheses.md §78 F229), and the proxy sends the model turns again
- *  from then. A model with keys in Chathub's metering map also gets them once the
- *  app's model contract or a map shows that some are left. */
+ *  from then. A model that counts on an allowance also gets them once the app's
+ *  model contract, or a map that has its keys, shows that some are left. */
 function officeAllowanceResponse(app: OfficeAgentApp, exhaustion: PriorityAccessExhaustion, model: string): Response {
   const when = exhaustion.window === "week" ? "this week" : "today";
   return jsonResponse(
@@ -2932,11 +2969,12 @@ function rateLimitResponse(throttle: { current: number; max: number } | null): R
 function throttledResponse(result: { errorCode?: string; message?: string }, backend: Backend = "chat"): Response {
   const scope = result.errorCode ? ` (${result.errorCode})` : "";
   const app = officeAgentFor(backend);
-  // An agent's `error_user_throttled` is the throttle that Chathub answers with `PerUserThrottled` (§78 F238).
-  // Its other throttles are a model's or a scenario's.
+  // The `error_user_throttled` of Word's agent is the throttle that Chathub answers with `PerUserThrottled`
+  // (§78 F238); that of Excel's agent, which has not been seen (§82), is taken for it too. An agent's other
+  // throttles are those of a model or of a scenario.
   const ofAccount = !app || result.errorCode === OFFICE_AGENT_USER_THROTTLED;
   const advice = !app ? " Retrying immediately does not help; it is triggered by starting many new conversations in a short time."
-    : ofAccount ? " Retrying immediately does not help: this is the account's throttle, which counts the turns of the `chat` backend and of the Office apps' agents together. M365_AVOID_THROTTLING=1 has the proxy pace its turns."
+    : ofAccount ? " Retrying immediately does not help: this is the account's throttle, which counts the turns of the `chat` backend and of Word's agent together. M365_AVOID_THROTTLING=1 has the proxy pace its turns."
     : "";
   return jsonResponse(429, {
     error: {
