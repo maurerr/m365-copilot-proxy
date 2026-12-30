@@ -181,6 +181,7 @@ export {
   redactFrame,
   tokenRefreshDelay,
   typeHeader,
+  type AugLoopBlob,
   type AugLoopClient,
   type AugLoopOpenOptions,
 } from "./augloop.js";
@@ -197,10 +198,15 @@ export {
 
 export {
   OfficeAgentSession,
+  OfficeAgentTurn,
   OFFICE_AGENT_ANNOTATIONS,
   OFFICE_AGENT_APOLOGIES,
   OFFICE_AGENT_LONG_TURN_CHARS,
+  OFFICE_AGENT_MODEL_ADJUSTED,
+  OFFICE_AGENT_MESSAGE_TOO_LARGE,
+  OFFICE_AGENT_MODEL_NOT_SERVED,
   OFFICE_AGENT_USER_THROTTLED,
+  OFFICE_AGENT_WORKFLOW,
   DEFAULT_OFFICE_AGENT_LEDGER_DIR,
   ChatDeleter,
   adjustmentResult,
@@ -208,6 +214,7 @@ export {
   deleteOfficeAgentChats,
   listOfficeAgentChats,
   noteOfficeAgentUsedUp,
+  officeAgentAdjusted,
   officeAgentChatDeletionsSettled,
   officeAgentChatSignal,
   officeAgentContractSignal,
@@ -216,6 +223,7 @@ export {
   officeAgentModelFor,
   officeAgentRefuses,
   officeAgentUsedUp,
+  officeAgentWorkflowOf,
   parseThought,
   readOfficeAgentContract,
   refreshOfficeAgentAllowance,
@@ -229,6 +237,11 @@ export {
   type OfficeAgentContractEntry,
   type OfficeAgentModel,
   type OfficeAgentSessionOptions,
+  type OfficeAgentTurnContext,
+  type OfficeAgentTurnReader,
+  type OfficeAgentTurnResult,
+  type OfficeAgentWorkflow,
+  type OfficeAgentWorkflowApp,
 } from "./office-agent.js";
 
 export {
@@ -242,6 +255,22 @@ export {
 } from "./excel-agent.js";
 
 export { EXCEL_FLIGHTS } from "./excel-flights.js";
+
+export {
+  POWERPOINT_AGENT,
+  POWERPOINT_ANNOTATIONS,
+  POWERPOINT_BLANK_PARTS,
+  POWERPOINT_CLIENT,
+  POWERPOINT_MODELS,
+  POWERPOINT_WORKFLOW,
+  powerPointChatSignal,
+  powerPointHistoryDocumentId,
+  powerPointPartKey,
+  powerPointQuestionsText,
+  resultOfPowerPointStatus,
+} from "./powerpoint-agent.js";
+
+export { POWERPOINT_FLIGHTS } from "./powerpoint-flights.js";
 
 export {
   WORD_AGENT,

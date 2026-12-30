@@ -214,6 +214,12 @@ describe("signals", () => {
     expect("appMetadata" in officeAgentChatSignal(APP, { ...base, conversationId: "" })).toBe(false);
   });
 
+  it("officeAgentChatSignal: throws for an app without one of the two fields that the chat signal of the OfficeAgent workflow needs", () => {
+    for (const field of ["context", "signal"] as const) {
+      expect(() => officeAgentChatSignal({ ...APP, [field]: undefined }, { ...base, conversationId: "" }), field).toThrow("TestApp has no context or no signal");
+    }
+  });
+
   it("officeAgentChatSignal: a later turn names the server's conversation, and a level when there is one", () => {
     const body = officeAgentChatSignal(APP, { ...base, conversationId: "server-1", effort: "high", webSearch: false });
     expect(body).toMatchObject({ conversationId: "server-1", isNewConversation: false });
@@ -762,6 +768,14 @@ describe("OfficeAgentSession", () => {
     ]);
   });
 
+  it("sends the chat signal with the base types of the workflow, and with web search off when the session's option says so", async () => {
+    const state = agent([{ pieces: ["a"] }, { pieces: ["b"] }]);
+    await turn(session({ webSearch: false }), "one", "auto");
+    await turn(session(), "two", "auto");
+    expect(state.chats.map((c) => context(c).webSearch)).toEqual([false, true]);
+    expect(state.chats[0].H_).toEqual({ T_: CHAT_SIGNAL, B_: ["AugLoop_MicrosoftAiPlugins_PluginFunctionInputSignal", "AugLoop_Signals_Signal"] });
+  });
+
   it("doesn't wait for the contract's answer, nor ask again while one is still to come", async () => {
     const state = agent([{ pieces: ["one"] }, { pieces: ["two"] }]);
     const answer = fake.onSignal;
@@ -1035,6 +1049,70 @@ describe("OfficeAgentSession", () => {
     expect(stream.fullText).toBe("Still Opus.");
   });
 
+  it("goes on with a turn when an adjustment of the model selection names an earlier turn's request", async () => {
+    const state = agent([{ pieces: ["one"] }, { completed: null }]);
+    const s = session();
+    await turn(s, "first", "claude-opus-5.5");
+    const stream = await s.run("second", "claude-opus-5.5");
+    await fake.until(() => state.functionResults.length === 2, "the second turn's document read");
+    fake.annotate(`${AGENT}OfficeAgentModelSelectionAdjustedAnnotation`, { requestId: state.chats[0].requestId, conversationId: "server-conversation-1", requestedModelId: "Opus55", effectiveSelection: "auto", reason: "opus_turn_limit", limitingPeriod: "daily", allowanceType: "turn", usedAllowance: 40, totalAllowance: 40 });
+    fake.annotate(`${AGENT}OfficeAgentAnnotation`, { requestId: state.chats[1].requestId, conversationId: "server-conversation-1", content: { messageType: "Chat", status: "completed", messageId: "m2", text: "two" } });
+    for await (const _ of stream) { /* drain */ }
+    expect(stream.result).toEqual({ value: "Success" });
+    expect(stream.fullText).toBe("two");
+    expect(state.cancelled).toEqual([]);
+  });
+
+  it("answers no function that the agent asks for in an earlier turn's request", async () => {
+    const state = agent([{ pieces: ["one"] }, { completed: null }]);
+    const s = session();
+    await turn(s, "first", "auto");
+    const stream = await s.run("second", "auto");
+    await fake.until(() => state.functionResults.length === 2, "the second turn's document read");
+    const ask = (requestId: string, name: string) => fake.annotate(`${AGENT}OfficeAgentInvokeFunctionAnnotation`, {
+      namespace: "testapp", functionName: "read_document", argumentsJson: "{}", invokeMetadata: { conversationId: "server-conversation-1", requestId },
+      workflowExecutionCorrelation: { callerMessageId: name, workflowExecutionId: name },
+    });
+    ask(state.chats[0].requestId, "earlier");
+    ask(state.chats[1].requestId, "present");
+    // The answer to the second of the two comes after the answer to the first would have.
+    await fake.until(() => fake.of("ExecutionCorrelatedClientResponse").length > 2, "the answer");
+    expect(fake.of("ExecutionCorrelatedClientResponse").slice(2).map((m) => m.workflowExecutionCorrelation.callerMessageId)).toEqual(["present"]);
+    fake.annotate(`${AGENT}OfficeAgentAnnotation`, { requestId: state.chats[1].requestId, conversationId: "server-conversation-1", content: { messageType: "Chat", status: "completed", messageId: "m2", text: "two" } });
+    for await (const _ of stream) { /* drain */ }
+    expect(stream.fullText).toBe("two");
+  });
+
+  it("answers an OfficeAgentSetClpAnnotation, which names no request, with success, and goes on with the turn", async () => {
+    const state = agent([{ completed: null }]);
+    const stream = await session().run("hi", "auto");
+    await fake.until(() => state.functionResults.length === 1, "the document read");
+    const correlation = { callerMessageId: "caller-clp", workflowExecutionId: "execution-clp" };
+    fake.annotate(`${AGENT}OfficeAgentSetClpAnnotation`, { workflowExecutionCorrelation: correlation });
+    await fake.until(() => fake.of("ExecutionCorrelatedClientResponse").length === 2, "the answer");
+    expect(fake.of("ExecutionCorrelatedClientResponse")[1]).toMatchObject({ workflowExecutionCorrelation: correlation, finalResponse: true, content: { success: true } });
+    fake.annotate(`${AGENT}OfficeAgentAnnotation`, { requestId: state.chats[0].requestId, conversationId: "server-conversation-1", content: { messageType: "Chat", status: "completed", messageId: "m1", text: "Done." } });
+    for await (const _ of stream) { /* drain */ }
+    expect(stream.fullText).toBe("Done.");
+    expect(stream.result).toEqual({ value: "Success" });
+  });
+
+  it("ends a turn whose agent asks for an approval as InternalError, cancels its signal and keeps nothing of its text", async () => {
+    const state = agent([{ pieces: ["I will"], completed: null }]);
+    const stream = await session().run("hi", "auto");
+    await fake.until(() => state.functionResults.length === 1, "the document read");
+    fake.annotate(`${AGENT}OfficeAgentAnnotation`, { requestId: state.chats[0].requestId, conversationId: "server-conversation-1", content: { messageType: "RequireHumanInTheLoop", status: "working", text: "" } });
+    for await (const _ of stream) { /* drain */ }
+    expect(stream.result).toMatchObject({ value: "InternalError", errorCode: "RequireHumanInTheLoop" });
+    expect(stream.fullText).toBe("");
+    await fake.until(() => state.cancelled.length === 1, "the cancel");
+    // AugLoop's cancel operation, which names the signal's type and its item.
+    const ops = fake.of("SyncMessage").flatMap((m) => m.ops);
+    const signal = ops.find((op: any) => op.parentPath[1] === CHAT_SIGNAL && op.H_.T_ === "AugLoop_Signals_SignalOperation");
+    const cancels = ops.filter((op: any) => op.H_.T_ === "AugLoop_Core_CancelSignalTriggeredWorkflowExecutionOperation");
+    expect(cancels.map((op: any) => [op.parentPath, op.items])).toEqual([[["Signal", CHAT_SIGNAL], [{ id: signal.items[0].id }]]]);
+  });
+
   it("sends no turn on a model the contract has marked used up or not paid for", async () => {
     const state = agent([{ pieces: ["Another model's turn, which asks the contract."] }], { Opus55: USED_UP, "fable-id": UNPAID });
     const s = session();
@@ -1092,6 +1170,69 @@ describe("OfficeAgentSession", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  // The refusal names no message. One rule, the same on every workflow, says when it is taken for the refusal of a turn's
+  // signal. These tests run it on the OfficeAgent workflow, and powerpoint-agent.test.ts on PowerPoint's workflow.
+  describe("the session's refusal of a message as too large", () => {
+    const LONG = "x".repeat(1_000_000);
+    const refuse = (more: Record<string, unknown> = {}) => fake.push({ error: "413 payload too large", code: 413, H_: { T_: "AugLoop_Session_Protocol_ErrorResponse", B_: ["AugLoop_Session_Protocol_Response"] }, ...more });
+    const read = async (stream: AsyncIterable<string>) => {
+      let text = "";
+      for await (const d of stream) text += d;
+      return text;
+    };
+    /** The agent's answer to the first turn, as one whole message. */
+    const answer = (chat: any) => fake.annotate(`${AGENT}OfficeAgentAnnotation`, { requestId: chat.requestId, conversationId: "server-conversation-1", content: { messageType: "Chat", status: "completed", messageId: "final-1", text: "answered" } });
+
+    it("ends a long turn that has had no answer at once, and the turn isn't sent again", async () => {
+      const state = agent([{ silent: true }]);
+      const stream = await session({ firstAnswerMs: 2_000 }).run(LONG, "auto");
+      await fake.until(() => state.chats.length === 1, "the chat signal");
+      refuse();
+      await read(stream);
+      expect(stream.result).toMatchObject({ value: "InternalError", errorCode: "message_too_large" });
+      expect([state.chats.length, fake.of("SessionInitMessage").length]).toEqual([1, 1]);
+    });
+
+    it("ends a long turn that its caller had stopped, and the session's next turn goes at once: the agent has nothing of the turn to stop", async () => {
+      const state = agent([{ silent: true }, { pieces: ["next"] }]);
+      const s = session();
+      const stop = new AbortController();
+      const stream = await s.run(LONG, "auto", stop.signal);
+      await fake.until(() => state.chats.length === 1, "the chat signal");
+      stop.abort();
+      const refused = Date.now();
+      refuse();
+      await read(stream);
+      expect(stream.result).toBeNull();
+      expect((await turn(s, "hi", "auto")).stream.fullText).toBe("next");
+      expect(Date.now() - refused).toBeLessThan(2_500); // without the 3 s that the agent of a stopped turn has to say that the conversation is ready
+      expect(state.cancelled).toEqual([]);
+    });
+
+    it("doesn't end a long turn that the agent has begun to answer", async () => {
+      const state = agent([{ readsDocument: false, completed: null }]);
+      const s = session();
+      const stream = await s.run(LONG, "auto");
+      await fake.until(() => s.serverConversationId !== "", "the turn's first annotation");
+      refuse();
+      answer(state.chats[0]);
+      expect(await read(stream)).toBe("answered");
+      expect(stream.result).toEqual({ value: "Success" });
+    });
+
+    it("doesn't end a long turn when it names another message, and neither does another error that names no message", async () => {
+      const state = agent([{ silent: true }]);
+      const stream = await session().run(LONG, "auto");
+      await fake.until(() => state.chats.length === 1, "the chat signal");
+      refuse({ messageId: "c9999" });
+      refuse({ code: 500, error: "InternalError" });
+      answer(state.chats[0]);
+      expect(await read(stream)).toBe("answered");
+      expect(stream.result).toEqual({ value: "Success" });
+      expect(state.chats).toHaveLength(1);
+    });
   });
 
   describe("a model's allowance", () => {
@@ -1564,6 +1705,41 @@ describe("OfficeAgentSession", () => {
     expect((await next).stream.fullText).toBe("second");
   });
 
+  it("sends the turn after a stopped one at once when the agent had said before the stop that the conversation is ready", async () => {
+    const state = agent([{ pieces: ["partial"], completed: null, late: [["ConversationReady", ""]] }, { pieces: ["second"] }]);
+    const stop = new AbortController();
+    const s = session();
+    const reply = (await s.run("one", "auto", stop.signal))[Symbol.asyncIterator]();
+    expect((await reply.next()).value).toBe("partial");
+    // The client answers each annotation that it has read with a Response, so it has read ConversationReady too.
+    await fake.until(() => fake.of("Response").length === fake.annotations.length, "the answers to the annotations");
+    stop.abort();
+    expect((await reply.next()).done).toBe(true);
+    const next = turn(s, "two", "auto");
+    await fake.until(() => state.chats.length === 2, "the next turn's signal"); // within a second: without that word it waits for 3 s
+    expect((await next).stream.fullText).toBe("second");
+  });
+
+  it("doesn't send the turn after a stopped one at another message, nor at the ConversationReady message of another request", async () => {
+    const state = agent([{ pieces: ["partial"], completed: null }, { pieces: ["second"] }]);
+    const stop = new AbortController();
+    const s = session();
+    const reply = (await s.run("one", "auto", stop.signal))[Symbol.asyncIterator]();
+    await reply.next();
+    stop.abort();
+    expect((await reply.next()).done).toBe(true);
+    const next = turn(s, "two", "auto");
+    const say = (requestId: string, content: Record<string, unknown>) => fake.annotate(`${AGENT}OfficeAgentAnnotation`, { requestId, conversationId: "server-conversation-1", content });
+    const ready = { messageType: "Progress", contentType: "ConversationReady", status: "working", text: "" };
+    say(state.chats[0].requestId, { messageType: "Disengaged", status: "canceled", text: "" });
+    say("another-request", ready);
+    await new Promise((r) => setTimeout(r, 100));
+    expect(state.chats).toHaveLength(1);
+    say(state.chats[0].requestId, ready);
+    await fake.until(() => state.chats.length === 2, "the next turn's signal"); // within a second: without that message it waits for 3 s
+    expect((await next).stream.fullText).toBe("second");
+  });
+
   it("cancels a turn that was aborted before its first annotation once that annotation has come: the server ignores an earlier cancel", async () => {
     // The agent goes on until it reads the cancel, or answers it with an apology, as a cancel at the first annotation was.
     for (const rest of [{ pieces: ["Nobody reads this."] }, { apology: { errorCode: 9, begun: true } }] satisfies FakeTurn[]) {
@@ -1638,6 +1814,21 @@ describe("OfficeAgentSession", () => {
     expect(fake.of("SessionInitMessage").map((m) => [m.socketNumber, m.sessionKey])).toEqual([[1, undefined], [2, undefined]]);
   });
 
+  it("goes on with a conversation on another session when the one that it began in is gone: the turn names the conversation, and its caller isn't told of a loss", async () => {
+    const state = agent([{ pieces: ["one"] }, { pieces: ["two"] }]);
+    const s = session();
+    await turn(s, "first", "auto");
+    fake.reconnect = "no session";
+    fake.drop();
+    await fake.until(() => fake.of("SessionInitMessage").length === 2 && fake.openSockets() === 0, "the end of the session's connection");
+    let told = 0;
+    const next = await turn(s, "second", "auto", { onConversationLost: () => { told++; } });
+    expect([next.stream.result, next.stream.fullText, next.stream.conversationLost, told]).toEqual([{ value: "Success" }, "two", false, 0]);
+    expect(state.chats.map((c) => [c.content.query, c.conversationId])).toEqual([["first", ""], ["second", "server-conversation-1"]]);
+    // A session init that names no key opens a session: the one between them was to connect to the first session again.
+    expect(fake.of("SessionInitMessage").map((m) => m.sessionKey)).toEqual([undefined, "key-1", undefined]);
+  });
+
   it("closing the session ends a turn that hasn't begun, and doesn't send it again", async () => {
     const state = agent([{ silent: true }, { pieces: ["Never asked for."] }]);
     const s = session();
@@ -1694,6 +1885,44 @@ describe("OfficeAgentSession", () => {
     const next = await turn(s, "again", "auto");
     expect(next.stream.result).toEqual({ value: "Success" });
     expect(fake.of("SessionInitMessage")).toHaveLength(2);
+  });
+
+  it("sends a later turn that nothing came for again in its conversation, also for a caller that passed onConversationLost", async () => {
+    const state = agent([{ pieces: ["one"] }, { silent: true }, { pieces: ["two"] }]);
+    const s = session({ firstAnswerMs: 100 });
+    await turn(s, "first", "auto");
+    let told = 0;
+    const next = await turn(s, "second", "auto", { onConversationLost: () => { told++; } });
+    expect([next.stream.result, next.stream.fullText, next.stream.conversationLost, told]).toEqual([{ value: "Success" }, "two", false, 0]);
+    expect(state.chats.map((c) => [c.content.query, c.conversationId])).toEqual([["first", ""], ["second", "server-conversation-1"], ["second", "server-conversation-1"]]);
+    expect(fake.of("SessionInitMessage").map((m) => m.sessionKey)).toEqual([undefined, undefined]);
+  });
+
+  it("sends a turn again also when its first signal was never sent: that signal waited for a new socket to a session that was gone", async () => {
+    const state = agent([{ pieces: ["one"] }, { silent: true }, { pieces: ["Answered on the third session."] }]);
+    const s = session({ firstAnswerMs: 150 });
+    await turn(s, "first", "auto");
+    // The session's socket closes, and the next turn comes while the client connects to the session again.
+    fake.reconnect = "no session";
+    fake.reconnectDelayMs = 100;
+    fake.drop();
+    await fake.until(() => fake.of("SessionInitMessage").length === 2, "the reconnect's session init");
+    const { stream } = await turn(s, "second", "auto");
+    expect([stream.result, stream.fullText]).toEqual([{ value: "Success" }, "Answered on the third session."]);
+    // Of the turn's three signals the server got two, on the two sessions that were opened for it.
+    expect(state.chats.map((c) => c.content.query)).toEqual(["first", "second", "second"]);
+    expect(fake.of("SessionInitMessage").map((m) => m.sessionKey === undefined)).toEqual([true, false, true, true]);
+  });
+
+  it("opens three sessions at most for a turn whose signal never leaves the client: the server closes each new session's socket at once, and the session is gone", async () => {
+    const state = agent([]);
+    const last = APP.client.annotations.at(-1);
+    fake.closeBehind = (m) => m.annotationType === last; // the turn's signal then waits for a new socket
+    fake.reconnect = "no session";
+    const stream = await session().run("hi", "auto");
+    await expect(stream[Symbol.asyncIterator]().next()).rejects.toThrow(/connection closed during the turn/);
+    expect(state.chats).toEqual([]);
+    expect(fake.of("SessionInitMessage").filter((m) => m.sessionKey === undefined)).toHaveLength(3);
   });
 
   it("a turn sent again waits for the turn budget first, and is recorded as a turn of its own", async () => {
